@@ -3,7 +3,7 @@
 // @name:en         ChatGPT with Date
 // @name:zh-CN      ChatGPT with Date
 // @namespace       https://github.com/jiang-taibai/chatgpt-with-date
-// @version         2.1.5
+// @version         2.1.4
 // @description     显示 ChatGPT 历史对话时间 与 实时对话时间的 Tampermonkey 插件。
 // @description:zh-CN   显示 ChatGPT 历史对话时间 与 实时对话时间的 Tampermonkey 插件。
 // @description:en  Tampermonkey plugin for displaying ChatGPT historical and real-time conversation time.
@@ -27,9 +27,8 @@
 
 // 更新日志
 /*
-v2.1.5 - 2026-12-20
+v2.1.4 - 2026-12-20
     修复：通过生成请求跟踪实时消息，不再依赖停止按钮与 article 元素同时出现。
-v2.1.4 - 2026-12-18
     优化：索引消息节点，按需批量渲染并去重，限制时间戳缓存和历史响应大小。
     修复：历史消息不再显示页面加载时间，实时估计时间与服务器时间分别标记。
     兼容：缩小 Fetch 监控范围，保留原始 Promise，并移除未使用的 GM_xmlhttpRequest 权限。
