@@ -3,7 +3,7 @@
 // @name:en         ChatGPT with Date
 // @name:zh-CN      ChatGPT with Date
 // @namespace       https://github.com/jiang-taibai/chatgpt-with-date
-// @version         2.1.4
+// @version         2.1.5
 // @description     显示 ChatGPT 历史对话时间 与 实时对话时间的 Tampermonkey 插件。
 // @description:zh-CN   显示 ChatGPT 历史对话时间 与 实时对话时间的 Tampermonkey 插件。
 // @description:en  Tampermonkey plugin for displaying ChatGPT historical and real-time conversation time.
@@ -27,6 +27,8 @@
 
 // 更新日志
 /*
+v2.1.5 - 2026-12-20
+    修复：通过生成请求跟踪实时消息，不再依赖停止按钮与 article 元素同时出现。
 v2.1.4 - 2026-12-18
     优化：索引消息节点，按需批量渲染并去重，限制时间戳缓存和历史响应大小。
     修复：历史消息不再显示页面加载时间，实时估计时间与服务器时间分别标记。
@@ -89,6 +91,8 @@ v1.1.0 - 2024-05-02 17:50:04
 */
 // Changelog
 /*
+v2.1.5 - 2026-12-20
+    Fix: Track live generation requests and render newly mounted messages without requiring a Stop button or article wrapper.
 v2.1.4 - 2026-12-18
     Optimize: Index mounted messages, batch and deduplicate rendering, and bound timestamp caching and history reads.
     Fix: Wait for authoritative history timestamps and label observed live estimates.
@@ -913,8 +917,8 @@ v1.1.0 - 2024-05-02 17:50:04
 
         getMessageRole(node, id) {
             return node.getAttribute('data-message-author-role') || this.messages.get(id)?.role ||
-                (node.hasAttribute('data-chatgpt-selection-message-id') ? 'assistant' : undefined) ||
-                (node.classList.contains('group/user-message') || node.hasAttribute('data-user-message-bubble')
+                ((node.hasAttribute('data-chatgpt-selection-message-id') || node.querySelector('[data-chatgpt-selection-message-id]')) ? 'assistant' : undefined) ||
+                (node.classList.contains('group/user-message') || node.hasAttribute('data-user-message-bubble') || node.querySelector('[data-user-message-bubble]')
                     ? 'user' : undefined);
         }
 
@@ -946,9 +950,15 @@ v1.1.0 - 2024-05-02 17:50:04
 
         static MaxHistoryBytes = 16 * 1024 * 1024;
         static HistoryPath = /^\/backend-api\/conversations?\/[^/]+(?:\/messages)?\/?$/;
-        static TurnSelector = 'article[data-testid^="conversation-turn-"], article[data-turn-id]';
+        static GenerationPath = /^\/backend-api\/(?:f\/)?conversation\/?$/;
+        static LiveMaxAge = 30 * 60 * 1000;
+        static RecentMountAge = 2000;
+        static RecentMountLimit = 64;
 
         init() {
+            this.recentMounts = new Map();
+            this.seenIds = new Map();
+            this.live = null;
             if (!IsConfigPage) this._initMonitorFetch();
             const start = () => {
                 this._setupMonitorAddedMessageNode(document.body);
@@ -979,13 +989,145 @@ v1.1.0 - 2024-05-02 17:50:04
             return typeof method === 'string' && method.toUpperCase() === 'GET';
         }
 
+        _isGenerationRequest(input, init) {
+            const url = typeof input === 'string' ? input : input?.url ?? input?.href;
+            if (typeof url !== 'string' || !url.includes('backend-api/')) return false;
+            const method = init?.method ?? input?.method ?? 'GET';
+            if (typeof method !== 'string' || method.toUpperCase() !== 'POST') return false;
+            try {
+                const parsed = new URL(url, document.baseURI);
+                return parsed.origin === location.origin && MonitorService.GenerationPath.test(parsed.pathname);
+            } catch (_) {
+                return false;
+            }
+        }
+
+        _beginLive() {
+            const now = Date.now();
+            const path = location.pathname;
+            const live = {path, start: now, userId: null, assistantId: null};
+            this.live = live;
+            // An optimistic user bubble can mount just before fetch starts.
+            // Reconsider only a recently mounted, still-visible tail user.
+            for (const [id, candidate] of this.recentMounts) {
+                if (candidate.path !== path || now - candidate.time > MonitorService.RecentMountAge) {
+                    this.recentMounts.delete(id);
+                }
+            }
+            this._renderLiveCandidates();
+            return live;
+        }
+
+        _liveForPath() {
+            const live = this.live;
+            if (!live || Date.now() - live.start > MonitorService.LiveMaxAge) {
+                this.live = null;
+                return null;
+            }
+            const path = location.pathname;
+            if (path !== live.path) {
+                // New chat creation may replace / or a project landing URL with /c/id.
+                // Do not carry a generation across existing conversation switches.
+                const initial = live.path === '/' || /^\/g\/[^/]+(?:\/project)?\/?$/.test(live.path);
+                if (initial && /\/c\/[^/]+\/?$/.test(path)) live.path = path;
+                else {
+                    this.live = null;
+                    return null;
+                }
+            }
+            return live;
+        }
+
+        _rememberMount(id) {
+            if (this.seenIds.has(id)) return;
+            this.seenIds.set(id, true);
+            if (this.seenIds.size > MessageService.CacheLimit) {
+                this.seenIds.delete(this.seenIds.keys().next().value);
+            }
+            if (this.messageService.getMessage(id)) return;
+            const now = Date.now();
+            this.recentMounts.set(id, {path: location.pathname, time: now});
+            if (this.recentMounts.size > MonitorService.RecentMountLimit) {
+                this.recentMounts.delete(this.recentMounts.keys().next().value);
+            }
+        }
+
+        _renderLiveCandidates() {
+            const live = this._liveForPath();
+            if (!live || live.assistantId) return;
+            const messages = this.messageService;
+            // Only a bounded candidate set is inspected, never a document-wide
+            // message query. The last mounted candidate per role wins.
+            let user, assistant;
+            for (const [id, candidate] of this.recentMounts) {
+                if (messages.getMessage(id)) {
+                    this.recentMounts.delete(id);
+                    continue;
+                }
+                if (candidate.path !== live.path || candidate.time < live.start - MonitorService.RecentMountAge) continue;
+                const node = messages.getMessageNode(id);
+                if (!node) continue;
+                const role = messages.getMessageRole(node, id);
+                if (role !== 'user' && role !== 'assistant') continue;
+                // Assistant candidates must mount after generation begins.
+                if (role === 'assistant' && candidate.time < live.start) continue;
+                const prior = role === 'user' ? user : assistant;
+                if (!prior || (prior.node.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+                    const item = {id, node, candidate, role};
+                    if (role === 'user') user = item;
+                    else assistant = item;
+                }
+            }
+            // Reject newly remounted historical nodes above a known later message.
+            // Walk the existing index only when there is a plausible candidate.
+            const isTail = (item, allowedFollowingId) => {
+                if (!item) return false;
+                for (const id of messages.nodes.keys()) {
+                    if (id === item.id || id === allowedFollowingId) continue;
+                    const node = messages.getMessageNode(id);
+                    if (!node) continue;
+                    const role = messages.getMessageRole(node, id);
+                    if ((role === 'user' || role === 'assistant') &&
+                        (item.node.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
+                }
+                return true;
+            };
+            const stamp = item => {
+                if (!item) return;
+                messages.addMessage(new MessageBO(item.id, item.role, item.candidate.time, 'observed'));
+                this.recentMounts.delete(item.id);
+                this.timeRendererService.addMessageToBeRendered(item.id);
+            };
+            if (!live.userId && user && isTail(user, assistant?.id)) {
+                live.userId = user.id;
+                stamp(user);
+            }
+            if (assistant && isTail(assistant)) {
+                // If both candidates are present, avoid an older assistant above the user.
+                const userNode = live.userId && messages.getMessageNode(live.userId);
+                if (!userNode || (userNode.compareDocumentPosition(assistant.node) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+                    live.assistantId = assistant.id;
+                    stamp(assistant);
+                }
+            }
+            // One visible assistant reply per generation request. A subsequent
+            // regenerate/edit/send opens a new session; no idle polling.
+        }
+
         _initMonitorFetch() {
             const monitor = this;
             unsafeWindow.fetch = new Proxy(unsafeWindow.fetch, {
                 apply(fetch, receiver, args) {
                     const result = Reflect.apply(fetch, receiver, args);
                     try {
-                        if (monitor._isHistoryRequest(args[0], args[1])) {
+                        if (monitor._isGenerationRequest(args[0], args[1])) {
+                            const live = monitor._beginLive();
+                            result.then(response => {
+                                if (!response.ok && monitor.live === live) monitor.live = null;
+                            }, () => {
+                                if (monitor.live === live) monitor.live = null;
+                            });
+                        } else if (monitor._isHistoryRequest(args[0], args[1])) {
                             // Register before the caller consumes the body. Return the
                             // original promise so other wrappers retain its identity.
                             result.then(response => monitor._readHistoryResponse(response), () => {});
@@ -1098,20 +1240,21 @@ v1.1.0 - 2024-05-02 17:50:04
                         continue;
                     }
                     for (const node of record.removedNodes) collect(node, removed);
-                    for (const node of record.addedNodes) collect(node, changed);
+                    for (const node of record.addedNodes) {
+                        collect(node, changed);
+                        if (node.nodeType === Node.ELEMENT_NODE &&
+                            (node.matches('[data-user-message-bubble], [data-chatgpt-selection-message-id]') ||
+                                node.querySelector('[data-user-message-bubble], [data-chatgpt-selection-message-id]'))) {
+                            const parent = record.target.closest?.(MessageService.MessageSelector);
+                            if (parent) changed.add(parent);
+                        }
+                    }
                 }
                 for (const node of removed) {
                     renderer.removeTag(node);
                     renderer.addMessageToBeRendered(messages.unindexNode(node));
                 }
 
-                // Historical mounts may happen long after startup. Only use the
-                // clock for new tail turns while the composer shows generation.
-                const turns = changed.size && !IsConfigPage &&
-                    root.querySelector('[data-testid="stop-button"]')
-                    ? root.querySelectorAll(MonitorService.TurnSelector) : [];
-                const tail = turns[turns.length - 1];
-                const previous = turns[turns.length - 2];
                 for (const node of changed) {
                     const oldId = messages.unindexNode(node);
                     const id = root.contains(node) ? this._indexMessageNode(node) : undefined;
@@ -1120,17 +1263,10 @@ v1.1.0 - 2024-05-02 17:50:04
                         renderer.addMessageToBeRendered(oldId);
                     }
                     if (!id) continue;
-                    if (!messages.getMessage(id) && oldId !== id && tail) {
-                        const turn = node.closest(MonitorService.TurnSelector);
-                        const role = messages.getMessageRole(node, id);
-                        if ((role === 'user' || role === 'assistant') &&
-                            (turn === tail || (role === 'user' && turn === previous &&
-                                tail.getAttribute('data-turn') === 'assistant'))) {
-                            messages.addMessage(new MessageBO(id, role, Date.now(), 'observed'));
-                        }
-                    }
+                    this._rememberMount(id);
                     renderer.addMessageToBeRendered(id);
                 }
+                if (changed.size && !IsConfigPage) this._renderLiveCandidates();
             });
             this.messageObserver.observe(root, {
                 childList: true,
@@ -1139,7 +1275,12 @@ v1.1.0 - 2024-05-02 17:50:04
                 attributeFilter: [...MessageService.IdAttributes, 'data-message-author-role']
             });
             for (const node of root.querySelectorAll(MessageService.MessageSelector)) {
-                renderer.addMessageToBeRendered(this._indexMessageNode(node));
+                const id = this._indexMessageNode(node);
+                if (id) {
+                    this.seenIds.set(id, true); // Initial history is never a live candidate.
+                    if (this.seenIds.size > MessageService.CacheLimit) this.seenIds.delete(this.seenIds.keys().next().value);
+                }
+                renderer.addMessageToBeRendered(id);
             }
         }
 
